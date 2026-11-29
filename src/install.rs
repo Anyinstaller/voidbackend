@@ -8,7 +8,7 @@ use crate::log;
 use crate::message::InstallSettings;
 use crate::path;
 use crate::payload;
-use crate::shortcut::{self, ShortcutSpec};
+use crate::shortcut::{self, ShortcutRoots, ShortcutSpec};
 use crate::winutil;
 
 const MAX_STAGE_ATTEMPTS: usize = 32;
@@ -114,6 +114,20 @@ pub fn install_with_progress<F>(
 where
     F: FnMut(InstallProgress),
 {
+    install_with_progress_and_roots(package_root, payload_path, config, settings, None, progress)
+}
+
+fn install_with_progress_and_roots<F>(
+    package_root: &Path,
+    payload_path: &Path,
+    config: &Config,
+    settings: &InstallSettings,
+    shortcut_roots: Option<&ShortcutRoots>,
+    progress: F,
+) -> Result<InstallOutcome>
+where
+    F: FnMut(InstallProgress),
+{
     let mut reporter = ProgressReporter::new(progress);
     reporter.emit(InstallStage::Validating, 0, None, None);
 
@@ -163,16 +177,16 @@ where
     })?;
     reporter.emit(InstallStage::Verifying, 80, None, None);
 
-    let shortcuts_requested = settings.create_start_menu_folder || settings.create_desktop_shortcut;
-    let launch_relative = if shortcuts_requested {
-        Some(select_launch_target(&contents.executables, &config.name)?)
+    let launch_relative = select_launch_target(&contents.executables, &config.name)?;
+    let shortcut_icon_relative =
+        prepare_shortcut_icon(package_root, config.icon.as_deref(), &stage);
+    let resolved_shortcut_roots;
+    let shortcut_roots = if let Some(roots) = shortcut_roots {
+        roots
     } else {
-        None
-    };
-    let shortcut_icon_relative = if shortcuts_requested {
-        prepare_shortcut_icon(package_root, config.icon.as_deref(), &stage)
-    } else {
-        None
+        resolved_shortcut_roots =
+            shortcut::resolve_shortcut_roots(settings.create_desktop_shortcut)?;
+        &resolved_shortcut_roots
     };
 
     reporter.emit(InstallStage::Committing, 85, None, None);
@@ -192,31 +206,32 @@ where
         return Err(with_rollback(error, rollback));
     }
 
-    if let Some(relative_target) = &launch_relative {
-        let target = install_location.join(relative_target);
-        if let Err(error) = verify_installed_target(&target, &install_location) {
-            let rollback = rollback_install(&install_location, backup_path.take());
-            return Err(with_rollback(error, rollback));
-        }
-        reporter.emit(InstallStage::CreatingShortcuts, 92, None, None);
-        let icon = shortcut_icon_relative
-            .as_ref()
-            .map(|relative| install_location.join(relative))
-            .unwrap_or_else(|| target.clone());
-        let shortcut_result = shortcut::create_shortcuts(&ShortcutSpec {
+    let target = install_location.join(&launch_relative);
+    if let Err(error) = verify_installed_target(&target, &install_location) {
+        let rollback = rollback_install(&install_location, backup_path.take());
+        return Err(with_rollback(error, rollback));
+    }
+    reporter.emit(InstallStage::CreatingShortcuts, 92, None, None);
+    let icon = shortcut_icon_relative
+        .as_ref()
+        .map(|relative| install_location.join(relative))
+        .unwrap_or_else(|| target.clone());
+    let shortcut_result = shortcut::create_shortcuts_with_roots(
+        &ShortcutSpec {
             name: config.name.clone(),
             target: target.clone(),
             icon,
             working_directory: install_location.clone(),
             create_desktop_shortcut: settings.create_desktop_shortcut,
             create_start_menu_folder: settings.create_start_menu_folder,
-        });
-        if let Err(error) = shortcut_result {
-            let rollback = rollback_install(&install_location, backup_path.take());
-            return Err(with_rollback(error, rollback));
-        }
-        reporter.emit(InstallStage::CreatingShortcuts, 96, None, None);
+        },
+        shortcut_roots,
+    );
+    if let Err(error) = shortcut_result {
+        let rollback = rollback_install(&install_location, backup_path.take());
+        return Err(with_rollback(error, rollback));
     }
+    reporter.emit(InstallStage::CreatingShortcuts, 96, None, None);
 
     reporter.emit(InstallStage::Finishing, 99, None, None);
     if let Some(backup) = backup_path {
@@ -231,7 +246,7 @@ where
 
     Ok(InstallOutcome {
         install_location,
-        launch_target: launch_relative,
+        launch_target: Some(launch_relative),
         files: contents.files,
         total_size: contents.total_size,
     })
@@ -621,6 +636,28 @@ mod tests {
             },
         }
     }
+    fn install_for_test(
+        package_root: &Path,
+        payload_path: &Path,
+        config: &Config,
+        settings: &InstallSettings,
+    ) -> Result<InstallOutcome> {
+        let shortcuts = tempfile::tempdir().unwrap();
+        let programs = shortcuts.path().join("Programs");
+        std::fs::create_dir(&programs).unwrap();
+        let roots = ShortcutRoots {
+            programs,
+            desktop: None,
+        };
+        install_with_progress_and_roots(
+            package_root,
+            payload_path,
+            config,
+            settings,
+            Some(&roots),
+            |_| {},
+        )
+    }
 
     #[test]
     fn installs_payload_transactionally() {
@@ -636,13 +673,79 @@ mod tests {
             create_start_menu_folder: false,
             create_desktop_shortcut: false,
         };
-        let outcome = install(package.path(), &payload, &config("Example"), &settings).unwrap();
+        let outcome =
+            install_for_test(package.path(), &payload, &config("Example"), &settings).unwrap();
         assert_eq!(outcome.files, 2);
         assert_eq!(std::fs::read(target.join("Example.exe")).unwrap(), b"exe");
         assert_eq!(
             std::fs::read(target.join("data/config.json")).unwrap(),
             b"{}"
         );
+    }
+
+    #[test]
+    fn creates_start_menu_shortcut_without_folder_when_folder_disabled() {
+        let package = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let shortcuts = tempfile::tempdir().unwrap();
+        let programs = shortcuts.path().join("Programs");
+        std::fs::create_dir(&programs).unwrap();
+        let payload = write_payload(package.path(), &[("Example.exe", b"exe")]);
+        let target = destination.path().join("apps").join("Example");
+        let settings = InstallSettings {
+            install_location: target.to_string_lossy().into_owned(),
+            create_start_menu_folder: false,
+            create_desktop_shortcut: false,
+        };
+        let roots = ShortcutRoots {
+            programs: programs.clone(),
+            desktop: None,
+        };
+
+        install_with_progress_and_roots(
+            package.path(),
+            &payload,
+            &config("Example"),
+            &settings,
+            Some(&roots),
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(programs.join("Example.lnk").is_file());
+        assert!(!programs.join("Example").exists());
+    }
+
+    #[test]
+    fn creates_start_menu_folder_when_enabled() {
+        let package = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let shortcuts = tempfile::tempdir().unwrap();
+        let programs = shortcuts.path().join("Programs");
+        std::fs::create_dir(&programs).unwrap();
+        let payload = write_payload(package.path(), &[("Example.exe", b"exe")]);
+        let target = destination.path().join("apps").join("Example");
+        let settings = InstallSettings {
+            install_location: target.to_string_lossy().into_owned(),
+            create_start_menu_folder: true,
+            create_desktop_shortcut: false,
+        };
+        let roots = ShortcutRoots {
+            programs: programs.clone(),
+            desktop: None,
+        };
+
+        install_with_progress_and_roots(
+            package.path(),
+            &payload,
+            &config("Example"),
+            &settings,
+            Some(&roots),
+            |_| {},
+        )
+        .unwrap();
+
+        assert!(programs.join("Example").join("Example.lnk").is_file());
     }
 
     #[test]
@@ -658,7 +761,7 @@ mod tests {
             create_start_menu_folder: false,
             create_desktop_shortcut: false,
         };
-        install(package.path(), &payload, &config("Example"), &settings).unwrap();
+        install_for_test(package.path(), &payload, &config("Example"), &settings).unwrap();
         assert!(!target.join("old.txt").exists());
         assert_eq!(std::fs::read(target.join("Example.exe")).unwrap(), b"new");
     }
@@ -676,7 +779,7 @@ mod tests {
             create_start_menu_folder: false,
             create_desktop_shortcut: false,
         };
-        assert!(install(package.path(), &payload, &config("Example"), &settings).is_err());
+        assert!(install_for_test(package.path(), &payload, &config("Example"), &settings).is_err());
         assert!(!target.exists());
         assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
     }

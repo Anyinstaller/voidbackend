@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
@@ -18,6 +19,7 @@ use windows::Win32::System::Pipes::{
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::UI::Shell::FOLDERID_Programs;
 
 use voidbackend::frame;
 use voidbackend::winutil;
@@ -219,6 +221,14 @@ impl Drop for ChildGuard {
     }
 }
 
+struct FileGuard(PathBuf);
+
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn write_payload(path: &std::path::Path) -> Result<()> {
     let file = std::fs::File::create(path)?;
     let mut writer = zip::ZipWriter::new(file);
@@ -233,14 +243,17 @@ fn complete_aip_installation_session() -> Result<()> {
     let package = tempfile::tempdir()?;
     let destination = tempfile::tempdir()?;
     let target = destination.path().join("apps").join("Example");
+    let session_id = winutil::random_hex::<16>()?;
+    let app_name = format!("AIPTest{}", &session_id[..8]);
+    let programs = winutil::known_folder(&FOLDERID_Programs)?;
+    let shortcut = programs.join(format!("{app_name}.lnk"));
+    let _shortcut_guard = FileGuard(shortcut.clone());
     write_payload(&package.path().join("payload.zip"))?;
     let config = format!(
-        "protocol = 1\nname = \"Example\"\n\n[defaults]\ninstallLocation = '{}'\ncreateStartMenuFolder = false\ncreateDesktopShortcut = false\n",
+        "protocol = 1\nname = \"{app_name}\"\n\n[defaults]\ninstallLocation = '{}'\ncreateStartMenuFolder = false\ncreateDesktopShortcut = false\n",
         target.display()
     );
     std::fs::write(package.path().join("config.toml"), config)?;
-
-    let session_id = winutil::random_hex::<16>()?;
     let pipe_name = format!("aip-{session_id}-backend");
     let server = PipeServer::create(&pipe_name)?;
     let mut child = ChildGuard(
@@ -312,6 +325,8 @@ fn complete_aip_installation_session() -> Result<()> {
         finished.document
     );
     assert_eq!(std::fs::read(target.join("Example.exe"))?, b"executable");
+    assert!(std::fs::symlink_metadata(&shortcut)?.is_file());
+    assert!(!programs.join(&app_name).exists());
     assert_eq!(
         std::fs::read_dir(target.parent().unwrap())?
             .filter_map(Result::ok)

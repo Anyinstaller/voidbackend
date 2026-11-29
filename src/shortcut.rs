@@ -33,73 +33,87 @@ struct Placement {
     installed: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct ShortcutRoots {
+    pub programs: PathBuf,
+    pub desktop: Option<PathBuf>,
+}
+
+pub(crate) fn resolve_shortcut_roots(create_desktop_shortcut: bool) -> Result<ShortcutRoots> {
+    let programs =
+        winutil::known_folder(&FOLDERID_Programs).context("Start Menu folder unavailable")?;
+    let desktop = if create_desktop_shortcut {
+        Some(winutil::known_folder(&FOLDERID_Desktop).context("desktop folder unavailable")?)
+    } else {
+        None
+    };
+    Ok(ShortcutRoots { programs, desktop })
+}
+
 /// Create the requested shortcuts transactionally. Existing link files are
 /// moved aside while temporary links are promoted, then restored if any step
-/// fails.
+/// fails. The Start Menu shortcut is always created; `create_start_menu_folder`
+/// only controls whether it is placed in an application folder or the Programs
+/// root.
 pub fn create_shortcuts(spec: &ShortcutSpec) -> Result<()> {
-    if !spec.create_desktop_shortcut && !spec.create_start_menu_folder {
-        return Ok(());
-    }
+    let roots = resolve_shortcut_roots(spec.create_desktop_shortcut)?;
+    create_shortcuts_with_roots(spec, &roots)
+}
 
+pub(crate) fn create_shortcuts_with_roots(
+    spec: &ShortcutSpec,
+    roots: &ShortcutRoots,
+) -> Result<()> {
     validate_target(&spec.target, &spec.icon, &spec.working_directory)?;
+    winutil::require_directory(&roots.programs, "Start Menu folder")?;
+    winutil::ensure_no_reparse_components(&roots.programs)?;
+
+    let desktop_folder = if spec.create_desktop_shortcut {
+        let folder = roots
+            .desktop
+            .as_ref()
+            .context("desktop folder unavailable")?;
+        winutil::require_directory(folder, "desktop folder")?;
+        winutil::ensure_no_reparse_components(folder)?;
+        Some(folder.clone())
+    } else {
+        None
+    };
+
     let shortcut_name = path::sanitize_file_name(&spec.name);
     let link_name = format!("{shortcut_name}.lnk");
 
-    let desktop_folder = if spec.create_desktop_shortcut {
-        let folder =
-            winutil::known_folder(&FOLDERID_Desktop).context("desktop folder unavailable")?;
-        winutil::require_directory(&folder, "desktop folder")?;
-        winutil::ensure_no_reparse_components(&folder)?;
-        Some(folder)
-    } else {
-        None
-    };
-
-    let programs_folder = if spec.create_start_menu_folder {
-        let folder =
-            winutil::known_folder(&FOLDERID_Programs).context("Start Menu folder unavailable")?;
-        winutil::require_directory(&folder, "Start Menu folder")?;
-        winutil::ensure_no_reparse_components(&folder)?;
-        Some(folder)
-    } else {
-        None
-    };
-
     let mut created_start_menu_folder = None;
-    let start_menu_folder = match programs_folder {
-        Some(folder) => {
-            let app_folder = folder.join(&shortcut_name);
-            match winutil::attributes_if_exists(&app_folder)? {
-                Some(attributes) => {
-                    if !winutil::is_directory(attributes) {
-                        bail!(
-                            "Start Menu shortcut path is not a directory: {}",
-                            app_folder.display()
-                        );
-                    }
-                    if winutil::is_reparse_point(attributes) {
-                        bail!("Start Menu shortcut directory is a reparse point");
-                    }
+    let start_menu_folder = if spec.create_start_menu_folder {
+        let app_folder = roots.programs.join(&shortcut_name);
+        match winutil::attributes_if_exists(&app_folder)? {
+            Some(attributes) => {
+                if !winutil::is_directory(attributes) {
+                    bail!(
+                        "Start Menu shortcut path is not a directory: {}",
+                        app_folder.display()
+                    );
                 }
-                None => {
-                    std::fs::create_dir(&app_folder).with_context(|| {
-                        format!(
-                            "failed to create Start Menu folder {}",
-                            app_folder.display()
-                        )
-                    })?;
-                    created_start_menu_folder = Some(app_folder.clone());
+                if winutil::is_reparse_point(attributes) {
+                    bail!("Start Menu shortcut directory is a reparse point");
                 }
             }
-            Some(app_folder)
+            None => {
+                std::fs::create_dir(&app_folder).with_context(|| {
+                    format!(
+                        "failed to create Start Menu folder {}",
+                        app_folder.display()
+                    )
+                })?;
+                created_start_menu_folder = Some(app_folder.clone());
+            }
         }
-        None => None,
+        app_folder
+    } else {
+        roots.programs.clone()
     };
 
-    let mut placements = Vec::new();
-    if let Some(folder) = start_menu_folder {
-        placements.push(Placement::new(folder.join(&link_name)));
-    }
+    let mut placements = vec![Placement::new(start_menu_folder.join(&link_name))];
     if let Some(folder) = desktop_folder {
         placements.push(Placement::new(folder.join(&link_name)));
     }
