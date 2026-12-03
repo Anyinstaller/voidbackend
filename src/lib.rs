@@ -18,6 +18,7 @@ pub mod message;
 pub mod path;
 pub mod payload;
 pub mod pipe;
+pub mod receipt;
 pub mod shortcut;
 pub mod winutil;
 

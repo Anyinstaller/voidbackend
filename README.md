@@ -19,7 +19,7 @@ AIP 规范 / AIP specification: <https://github.com/Anyinstaller/aip/blob/main/d
 ## 功能 / Features
 
 - AIP v1 的 4 字节小端长度前缀 + UTF-8 TOML 帧。
-- `setInstallLocation`、`setCreateStartMenuFolder`、`setCreateDesktopShortcut`、`startInstall`、`installProgress`、`installFinished` 完整消息流。
+- `setInstallLocation`、`setCreateStartMenuFolder`、`setCreateDesktopShortcut`、`queryInstallState`、`installState`、`startInstall`、`installProgress`、`installFinished` 完整消息流。
 - 实时发送 `installProgress`：稳定阶段、单调百分比和可选 `current` / `total` 字节进度。
 - “后发有效”：首次 `startInstall` 前最后一个合法设置生效；非法设置会使对应字段失效，后续合法设置可清除该失效状态。
 - 命名管道使用 `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` 打开。
@@ -86,13 +86,15 @@ backend.exe --aip-pipe-name aip-<32-hex-session-id>-backend
 3. 在目标父目录下创建随机私有暂存目录。
 4. 解压并逐项校验 payload。
 5. 递归复查暂存树，并定位快捷方式目标。
-6. 将已有安装目录移动到同级的随机备份目录。
-7. 将暂存目录重命名为正式安装目录。
-8. 恢复安装目录的 DACL 继承。
-9. 创建或替换快捷方式。
-10. 删除旧安装备份；任一步失败则回滚新目录与快捷方式。
+6. 读取 `.aip-install.toml`，校验应用身份、版本和降级策略。
+7. 已有安装时，将旧目录复制到新的私有升级暂存树，再覆盖新 payload 并写入新收据。
+8. 将已有安装目录移动到同级的随机备份目录。
+9. 将暂存或升级目录重命名为正式安装目录。
+10. 恢复安装目录的 DACL 继承。
+11. 创建或替换快捷方式。
+12. 删除旧安装备份；任一步失败则回滚新目录与快捷方式。
 
-> **更新语义 / Update semantics:** 安装目录按整体替换处理，不与旧目录合并。旧目录只在新安装和快捷方式全部成功后删除。AIP 不规定用户数据保留策略；需要保留用户数据的安装包应把数据放在安装目录之外，或由后续专门的 backend 策略实现。
+> **更新语义 / Update semantics:** 全新安装创建 `.aip-install.toml` 收据。已有安装按 `appId` 和 `versionCode` 协商升级、重装或降级；升级会复制旧目录中的普通文件，覆盖新 payload，并在成功后写回新收据。用户创建的非托管文件会保留，旧版本遗留的托管文件不会在 AIP v1 中自动删除。默认拒绝降级，只有 `upgrade.allowDowngrade = true` 才允许。
 
 ## 快捷方式目标选择 / Shortcut target selection
 
@@ -172,7 +174,7 @@ cargo build --release
 - 安装路径与包路径校验；
 - 私有目录 DACL；
 - ZIP 正常解压、CRC/路径/链接/压缩比拒绝；
-- 已有安装的事务替换；
+- 已有安装的保留数据升级、收据校验和默认降级拒绝；
 - Shell Link 实际创建；
 - 命名管道完整 AIP 会话，包括一次写入多帧。
 

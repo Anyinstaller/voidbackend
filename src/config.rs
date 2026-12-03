@@ -15,9 +15,18 @@ pub const PROTOCOL_VERSION: i64 = 1;
 pub struct Config {
     pub protocol: i64,
     pub name: String,
+    pub app_id: Option<String>,
+    pub version: Option<String>,
+    pub version_code: Option<i64>,
     pub icon: Option<String>,
     pub background: Option<String>,
     pub defaults: Defaults,
+    pub upgrade: UpgradePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UpgradePolicy {
+    pub allow_downgrade: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +66,32 @@ impl Config {
         };
         validate_name(&name)?;
 
+        let app_id = optional_text(table.get("appId"), "appId")?;
+        if let Some(app_id) = &app_id {
+            validate_app_id(app_id)?;
+        }
+        let version = optional_text(table.get("version"), "version")?;
+        if let Some(version) = &version {
+            validate_version(version)?;
+        }
+        let version_code = match table.get("versionCode") {
+            Some(Value::Integer(value)) if *value >= 0 => Some(*value),
+            Some(Value::Integer(_)) => bail!("versionCode must not be negative"),
+            Some(_) => bail!("versionCode must be an integer"),
+            None => None,
+        };
+        let upgrade = match table.get("upgrade") {
+            Some(Value::Table(value)) => UpgradePolicy {
+                allow_downgrade: match value.get("allowDowngrade") {
+                    Some(Value::Boolean(value)) => *value,
+                    Some(_) => bail!("upgrade.allowDowngrade must be a boolean"),
+                    None => false,
+                },
+            },
+            Some(_) => bail!("[upgrade] must be a table"),
+            None => UpgradePolicy::default(),
+        };
+
         let icon = optional_resource_path(table.get("icon"), "icon", false)?;
         let background = optional_resource_path(table.get("background"), "background", true)?;
 
@@ -88,6 +123,9 @@ impl Config {
         Ok(Self {
             protocol,
             name,
+            app_id,
+            version,
+            version_code,
             icon,
             background,
             defaults: Defaults {
@@ -95,7 +133,18 @@ impl Config {
                 create_start_menu_folder,
                 create_desktop_shortcut,
             },
+            upgrade,
         })
+    }
+
+    pub fn app_identity(&self) -> &str {
+        self.app_id.as_deref().unwrap_or(&self.name)
+    }
+
+    pub fn display_version(&self) -> Option<String> {
+        self.version
+            .clone()
+            .or_else(|| self.version_code.map(|code| code.to_string()))
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -118,6 +167,34 @@ impl Config {
         }
         Self::parse(&bytes)
     }
+}
+
+fn optional_text(value: Option<&Value>, field: &str) -> Result<Option<String>> {
+    match value {
+        Some(Value::String(value)) if value.is_empty() => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => bail!("{field} must be a string"),
+        None => Ok(None),
+    }
+}
+
+fn validate_app_id(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.len() > 128
+        || !value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+    {
+        bail!("appId must be 1-128 ASCII letters, digits, dots, dashes or underscores");
+    }
+    Ok(())
+}
+
+fn validate_version(value: &str) -> Result<()> {
+    if value.is_empty() || value.chars().count() > 64 || value.chars().any(char::is_control) {
+        bail!("version must be 1-64 characters without control characters");
+    }
+    Ok(())
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -180,10 +257,39 @@ createDesktopShortcut = false
         let config = Config::parse(VALID.as_bytes()).unwrap();
         assert_eq!(config.protocol, 1);
         assert_eq!(config.name, "Example App");
+        assert_eq!(config.app_id, None);
+        assert_eq!(config.version, None);
+        assert_eq!(config.version_code, None);
         assert_eq!(config.icon.as_deref(), Some("assets/icon.ico"));
         assert_eq!(config.background.as_deref(), Some("assets/background.avif"));
         assert!(config.defaults.create_start_menu_folder);
         assert!(!config.defaults.create_desktop_shortcut);
+    }
+
+    #[test]
+    fn parses_upgrade_metadata_and_policy() {
+        let config = Config::parse(
+            br#"
+protocol = 1
+name = "Example App"
+appId = "com.example.app"
+version = "1.2.3"
+versionCode = 10203
+
+[upgrade]
+allowDowngrade = true
+
+[defaults]
+installLocation = "C:\\Apps\\X"
+createStartMenuFolder = true
+createDesktopShortcut = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.app_identity(), "com.example.app");
+        assert_eq!(config.version.as_deref(), Some("1.2.3"));
+        assert_eq!(config.version_code, Some(10203));
+        assert!(config.upgrade.allow_downgrade);
     }
 
     #[test]
@@ -216,6 +322,9 @@ createDesktopShortcut = true
             ("protocol = 1\nname = \"X\"\nbackground = 'C:\\outside.avif'\n[defaults]\ninstallLocation = 'C:\\X'\ncreateStartMenuFolder = true\ncreateDesktopShortcut = true", "background"),
             ("protocol = 1\nname = \"X\"\n[defaults]\ninstallLocation = '\\\\server\\share\\X'\ncreateStartMenuFolder = true\ncreateDesktopShortcut = true", "install"),
             ("protocol = 1\nname = \"X\"\n[defaults]\ninstallLocation = 'C:\\X'\ncreateStartMenuFolder = \"yes\"\ncreateDesktopShortcut = true", "StartMenu"),
+            ("protocol = 1\nname = \"X\"\nappId = \"bad/id\"\n[defaults]\ninstallLocation = 'C:\\X'\ncreateStartMenuFolder = true\ncreateDesktopShortcut = true", "appId"),
+            ("protocol = 1\nname = \"X\"\nversionCode = -1\n[defaults]\ninstallLocation = 'C:\\X'\ncreateStartMenuFolder = true\ncreateDesktopShortcut = true", "versionCode"),
+            ("protocol = 1\nname = \"X\"\n[upgrade]\nallowDowngrade = \"yes\"\n[defaults]\ninstallLocation = 'C:\\X'\ncreateStartMenuFolder = true\ncreateDesktopShortcut = true", "allowDowngrade"),
         ];
         for (text, label) in cases {
             assert!(

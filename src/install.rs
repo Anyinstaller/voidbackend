@@ -8,6 +8,7 @@ use crate::log;
 use crate::message::InstallSettings;
 use crate::path;
 use crate::payload;
+use crate::receipt::{self, InstallOperation};
 use crate::shortcut::{self, ShortcutRoots, ShortcutSpec};
 use crate::winutil;
 
@@ -18,6 +19,7 @@ const MAX_ICON_BYTES: u64 = 64 * 1024 * 1024;
 pub struct InstallOutcome {
     pub install_location: PathBuf,
     pub launch_target: Option<PathBuf>,
+    pub operation: InstallOperation,
     pub files: usize,
     pub total_size: u64,
 }
@@ -189,9 +191,36 @@ where
         &resolved_shortcut_roots
     };
 
+    let install_state = receipt::inspect(&install_location, config)?;
+    if !install_state.allowed {
+        bail!(
+            "{}",
+            install_state
+                .reason
+                .unwrap_or_else(|| "this installation is not allowed".to_string())
+        );
+    }
+    let operation = install_state.operation;
+
     reporter.emit(InstallStage::Committing, 85, None, None);
+    let mut upgrade_guard = if install_state.installed {
+        let merged = create_stage_directory(parent)?;
+        let guard = PathGuard::new(merged.clone());
+        merge_tree(&install_location, &merged)?;
+        merge_tree(&stage, &merged)?;
+        receipt::write(&merged, config)?;
+        Some(guard)
+    } else {
+        receipt::write(&stage, config)?;
+        None
+    };
+    let commit_source = upgrade_guard
+        .as_ref()
+        .map(|guard| guard.path.clone())
+        .unwrap_or_else(|| stage.clone());
+
     let mut backup_path = backup_existing_install(&install_location, parent)?;
-    if let Err(error) = commit_stage(&stage, &install_location) {
+    if let Err(error) = commit_stage(&commit_source, &install_location) {
         let rollback = if let Some(backup) = backup_path.take() {
             restore_backup(&install_location, backup)
         } else {
@@ -199,7 +228,11 @@ where
         };
         return Err(with_rollback(error, rollback));
     }
-    stage_guard.mark_moved();
+    if let Some(guard) = upgrade_guard.as_mut() {
+        guard.mark_moved();
+    } else {
+        stage_guard.mark_moved();
+    }
 
     if let Err(error) = reset_dacl_tree(&install_location) {
         let rollback = rollback_install(&install_location, backup_path.take());
@@ -247,10 +280,100 @@ where
     Ok(InstallOutcome {
         install_location,
         launch_target: Some(launch_relative),
+        operation,
         files: contents.files,
         total_size: contents.total_size,
     })
 }
+/// Copy a regular file/directory tree into an already-created destination,
+/// replacing files with the same relative path. Reparse points and special
+/// objects are rejected so an upgrade cannot copy outside the install tree.
+fn merge_tree(source: &Path, destination: &Path) -> Result<()> {
+    winutil::require_directory(source, "merge source")?;
+    winutil::require_directory(destination, "merge destination")?;
+    winutil::ensure_no_reparse_components(source)?;
+    winutil::ensure_no_reparse_components(destination)?;
+
+    let mut stack = vec![source.to_path_buf()];
+    while let Some(source_dir) = stack.pop() {
+        for entry in std::fs::read_dir(&source_dir).with_context(|| {
+            format!(
+                "failed to read merge source directory {}",
+                source_dir.display()
+            )
+        })? {
+            let entry = entry?;
+            let source_path = entry.path();
+            let relative = source_path.strip_prefix(source).with_context(|| {
+                format!("merge source escaped its root: {}", source_path.display())
+            })?;
+            let destination_path = destination.join(relative);
+            let metadata = std::fs::symlink_metadata(&source_path)
+                .with_context(|| format!("failed to inspect {}", source_path.display()))?;
+            if metadata.file_attributes() & winutil::FILE_ATTRIBUTE_REPARSE_POINT_BITS != 0 {
+                bail!(
+                    "merge source contains a reparse point: {}",
+                    source_path.display()
+                );
+            }
+            if metadata.is_dir() {
+                if let Some(attributes) = winutil::attributes_if_exists(&destination_path)? {
+                    if !winutil::is_directory(attributes) || winutil::is_reparse_point(attributes) {
+                        bail!(
+                            "upgrade destination conflicts with directory: {}",
+                            destination_path.display()
+                        );
+                    }
+                } else {
+                    std::fs::create_dir(&destination_path).with_context(|| {
+                        format!(
+                            "failed to create upgrade directory {}",
+                            destination_path.display()
+                        )
+                    })?;
+                }
+                stack.push(source_path);
+                continue;
+            }
+            if !metadata.is_file() {
+                bail!(
+                    "merge source contains an unsupported object: {}",
+                    source_path.display()
+                );
+            }
+            if let Some(attributes) = winutil::attributes_if_exists(&destination_path)? {
+                if winutil::is_directory(attributes) || winutil::is_reparse_point(attributes) {
+                    bail!(
+                        "upgrade destination conflicts with file: {}",
+                        destination_path.display()
+                    );
+                }
+                winutil::clear_readonly(&destination_path)?;
+                std::fs::remove_file(&destination_path).with_context(|| {
+                    format!(
+                        "failed to replace upgrade file {}",
+                        destination_path.display()
+                    )
+                })?;
+            }
+            if let Some(parent) = destination_path.parent() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create upgrade parent {}", parent.display())
+                })?;
+            }
+            std::fs::copy(&source_path, &destination_path).with_context(|| {
+                format!(
+                    "failed to copy {} to {}",
+                    source_path.display(),
+                    destination_path.display()
+                )
+            })?;
+        }
+    }
+    reset_dacl_tree(destination)?;
+    Ok(())
+}
+
 /// Commit the staged tree before replacing the previous destination. This
 /// split lets the caller preserve the old tree until shortcuts are complete.
 fn commit_stage(stage: &Path, target: &Path) -> Result<()> {
@@ -627,6 +750,9 @@ mod tests {
         Config {
             protocol: 1,
             name: name.to_string(),
+            app_id: Some(format!("test.{}", name.to_ascii_lowercase())),
+            version: Some("1.0.0".into()),
+            version_code: Some(100),
             icon: None,
             background: None,
             defaults: Defaults {
@@ -634,6 +760,7 @@ mod tests {
                 create_start_menu_folder: false,
                 create_desktop_shortcut: false,
             },
+            upgrade: crate::config::UpgradePolicy::default(),
         }
     }
     fn install_for_test(
@@ -761,9 +888,76 @@ mod tests {
             create_start_menu_folder: false,
             create_desktop_shortcut: false,
         };
-        install_for_test(package.path(), &payload, &config("Example"), &settings).unwrap();
-        assert!(!target.join("old.txt").exists());
+        let outcome =
+            install_for_test(package.path(), &payload, &config("Example"), &settings).unwrap();
+        assert_eq!(outcome.operation, InstallOperation::Upgrade);
+        assert_eq!(std::fs::read(target.join("old.txt")).unwrap(), b"old");
         assert_eq!(std::fs::read(target.join("Example.exe")).unwrap(), b"new");
+        assert!(target.join(receipt::RECEIPT_FILE).is_file());
+    }
+
+    #[test]
+    fn upgrades_in_place_and_preserves_user_data() {
+        let package = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let target = destination.path().join("apps").join("Example");
+        let settings = InstallSettings {
+            install_location: target.to_string_lossy().into_owned(),
+            create_start_menu_folder: false,
+            create_desktop_shortcut: false,
+        };
+
+        let payload = write_payload(package.path(), &[("Example.exe", b"v1")]);
+        let mut first = config("Example");
+        first.version = Some("1.0.0".into());
+        first.version_code = Some(100);
+        let outcome = install_for_test(package.path(), &payload, &first, &settings).unwrap();
+        assert_eq!(outcome.operation, InstallOperation::Install);
+        std::fs::write(target.join("user-data.txt"), b"keep").unwrap();
+
+        let payload = write_payload(
+            package.path(),
+            &[("Example.exe", b"v2"), ("new-file.txt", b"new")],
+        );
+        let mut second = config("Example");
+        second.version = Some("1.1.0".into());
+        second.version_code = Some(110);
+        let outcome = install_for_test(package.path(), &payload, &second, &settings).unwrap();
+        assert_eq!(outcome.operation, InstallOperation::Upgrade);
+        assert_eq!(std::fs::read(target.join("Example.exe")).unwrap(), b"v2");
+        assert_eq!(std::fs::read(target.join("new-file.txt")).unwrap(), b"new");
+        assert_eq!(
+            std::fs::read(target.join("user-data.txt")).unwrap(),
+            b"keep"
+        );
+        let state = receipt::inspect(&target, &second).unwrap();
+        assert_eq!(state.current_version_code, Some(110));
+    }
+
+    #[test]
+    fn rejects_downgrade_by_default() {
+        let package = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let target = destination.path().join("apps").join("Example");
+        let settings = InstallSettings {
+            install_location: target.to_string_lossy().into_owned(),
+            create_start_menu_folder: false,
+            create_desktop_shortcut: false,
+        };
+
+        let payload = write_payload(package.path(), &[("Example.exe", b"v2")]);
+        let mut newer = config("Example");
+        newer.version = Some("2.0.0".into());
+        newer.version_code = Some(200);
+        install_for_test(package.path(), &payload, &newer, &settings).unwrap();
+
+        let payload = write_payload(package.path(), &[("Example.exe", b"v1")]);
+        let mut older = config("Example");
+        older.version = Some("1.0.0".into());
+        older.version_code = Some(100);
+        let error = install_for_test(package.path(), &payload, &older, &settings).unwrap_err();
+        assert!(format!("{error:#}").contains("downgrade"));
+        assert_eq!(std::fs::read(target.join("Example.exe")).unwrap(), b"v2");
     }
 
     #[test]

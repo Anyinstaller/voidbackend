@@ -5,6 +5,7 @@ use toml::{Table, Value};
 use crate::config::Defaults;
 use crate::frame::Frame;
 use crate::path;
+use crate::receipt::InstallState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Setting<T> {
@@ -22,6 +23,7 @@ pub struct InstallSettings {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionAction {
     Ignore,
+    QueryInstallState(Result<String, String>),
     Install(Result<InstallSettings, String>),
 }
 
@@ -84,6 +86,14 @@ impl SessionState {
                         parse_bool_setting(&frame.document, "setCreateDesktopShortcut");
                 }
                 SessionAction::Ignore
+            }
+            "queryInstallState" => {
+                let result = match frame.document.get("location").and_then(Value::as_str) {
+                    Some(location) => path::validate_install_location(location, Some(session_root))
+                        .map_err(|error| format!("{error:#}")),
+                    None => Err("queryInstallState requires a string location".to_string()),
+                };
+                SessionAction::QueryInstallState(result)
             }
             "startInstall" if !self.started => {
                 self.started = true;
@@ -172,7 +182,35 @@ pub fn install_progress(
     table
 }
 
-pub fn install_finished(success: bool, error: Option<&str>) -> Table {
+pub fn install_state(state: &InstallState) -> Table {
+    let mut table = Table::new();
+    table.insert("type".into(), Value::String("installState".into()));
+    table.insert("valid".into(), Value::Boolean(state.valid));
+    table.insert("installed".into(), Value::Boolean(state.installed));
+    table.insert(
+        "operation".into(),
+        Value::String(state.operation.as_str().into()),
+    );
+    table.insert("allowed".into(), Value::Boolean(state.allowed));
+    if let Some(version) = &state.current_version {
+        table.insert("currentVersion".into(), Value::String(version.clone()));
+    }
+    if let Some(version_code) = state.current_version_code {
+        table.insert("currentVersionCode".into(), Value::Integer(version_code));
+    }
+    if let Some(version) = &state.version {
+        table.insert("version".into(), Value::String(version.clone()));
+    }
+    if let Some(version_code) = state.version_code {
+        table.insert("versionCode".into(), Value::Integer(version_code));
+    }
+    if let Some(reason) = &state.reason {
+        table.insert("reason".into(), Value::String(sanitize_error(reason)));
+    }
+    table
+}
+
+pub fn install_finished(success: bool, error: Option<&str>, operation: Option<&str>) -> Table {
     let mut table = Table::new();
     table.insert(
         "type".to_string(),
@@ -181,6 +219,12 @@ pub fn install_finished(success: bool, error: Option<&str>) -> Table {
     table.insert("success".to_string(), Value::Boolean(success));
     if let Some(error) = error {
         table.insert("error".to_string(), Value::String(sanitize_error(error)));
+    }
+    if let Some(operation) = operation {
+        table.insert(
+            "operation".to_string(),
+            Value::String(operation.to_string()),
+        );
     }
     table
 }
@@ -286,6 +330,26 @@ mod tests {
     }
 
     #[test]
+    fn queries_install_state_without_starting_installation() {
+        let root = std::env::current_dir().unwrap();
+        let mut state = SessionState::new(&defaults(), &root).unwrap();
+        let location = test_install_location("Query");
+        let SessionAction::QueryInstallState(Ok(parsed)) = state.apply(
+            &frame(&format!(
+                "type = \"queryInstallState\"\nlocation = '{location}'"
+            )),
+            &root,
+        ) else {
+            panic!("expected install-state query");
+        };
+        assert_eq!(parsed, location);
+        assert!(matches!(
+            state.apply(&frame("type = \"startInstall\""), &root),
+            SessionAction::Install(Ok(_))
+        ));
+    }
+
+    #[test]
     fn only_first_start_install_takes_effect() {
         let root = std::env::current_dir().unwrap();
         let mut state = SessionState::new(&defaults(), &root).unwrap();
@@ -325,9 +389,32 @@ mod tests {
 
     #[test]
     fn formats_failure_message() {
-        let table = install_finished(false, Some("bad\0error"));
+        let table = install_finished(false, Some("bad\0error"), None);
         assert_eq!(table["type"].as_str(), Some("installFinished"));
         assert_eq!(table["success"].as_bool(), Some(false));
         assert_eq!(table["error"].as_str(), Some("baderror"));
+    }
+
+    #[test]
+    fn formats_upgrade_state_and_finished_operation() {
+        let state = InstallState {
+            valid: true,
+            installed: true,
+            operation: crate::receipt::InstallOperation::Upgrade,
+            allowed: true,
+            current_version: Some("1.0.0".into()),
+            current_version_code: Some(100),
+            version: Some("1.1.0".into()),
+            version_code: Some(110),
+            reason: None,
+        };
+        let table = install_state(&state);
+        assert_eq!(table["type"].as_str(), Some("installState"));
+        assert_eq!(table["operation"].as_str(), Some("upgrade"));
+        assert_eq!(table["currentVersion"].as_str(), Some("1.0.0"));
+        assert_eq!(table["versionCode"].as_integer(), Some(110));
+
+        let finished = install_finished(true, None, Some("upgrade"));
+        assert_eq!(finished["operation"].as_str(), Some("upgrade"));
     }
 }

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use zip::CompressionMethod;
 
 use crate::path;
+use crate::receipt::RECEIPT_FILE;
 use crate::winutil;
 
 pub const MAX_ZIP_ENTRIES: usize = 100_000;
@@ -137,6 +138,9 @@ where
             if normalized != trimmed {
                 bail!("ZIP paths must use '/' separators: {raw_name:?}");
             }
+            if normalized.eq_ignore_ascii_case(RECEIPT_FILE) {
+                bail!("payload.zip uses the reserved AIP install receipt path");
+            }
             let key = normalized.to_lowercase();
             if files.contains(&key) {
                 bail!("payload.zip has both a file and a directory named {normalized:?}");
@@ -160,6 +164,9 @@ where
             path::validate_package_relative(raw_name.as_ref()).context("invalid ZIP entry path")?;
         if normalized != raw_name.as_ref() {
             bail!("ZIP paths must use '/' separators: {raw_name:?}");
+        }
+        if normalized.eq_ignore_ascii_case(RECEIPT_FILE) {
+            bail!("payload.zip uses the reserved AIP install receipt path");
         }
         let size = entry.size();
         let compressed = entry.compressed_size();
@@ -383,6 +390,9 @@ pub fn verify_tree(stage: &Path) -> Result<PayloadContents> {
                 .context("staged tree contains an invalid relative path")?;
             if normalized != relative {
                 bail!("staged tree uses a non-canonical relative path: {relative:?}");
+            }
+            if normalized.eq_ignore_ascii_case(RECEIPT_FILE) {
+                bail!("staged tree uses the reserved AIP install receipt path");
             }
             if metadata.is_dir() {
                 directories.push(path);

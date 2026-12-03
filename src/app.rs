@@ -11,6 +11,7 @@ use crate::install;
 use crate::log;
 use crate::message::{self, SessionAction, SessionState};
 use crate::pipe::PipeClient;
+use crate::receipt;
 use crate::winutil;
 
 /// Run one AIP v1 backend session.
@@ -36,6 +37,17 @@ where
         let frame = pipe.read_frame()?;
         match state.apply(&frame, &package_root) {
             SessionAction::Ignore => continue,
+            SessionAction::QueryInstallState(location) => {
+                let install_state = match location {
+                    Ok(location) => {
+                        receipt::inspect(Path::new(&location), &config).unwrap_or_else(|error| {
+                            receipt::InstallState::invalid(&config, format!("{error:#}"))
+                        })
+                    }
+                    Err(error) => receipt::InstallState::invalid(&config, error),
+                };
+                pipe.write_table(&message::install_state(&install_state))?;
+            }
             SessionAction::Install(settings) => {
                 let response = match settings {
                     Ok(settings) => {
@@ -70,18 +82,22 @@ where
                                     outcome.files,
                                     outcome.install_location.display()
                                 ));
-                                message::install_finished(true, None)
+                                message::install_finished(
+                                    true,
+                                    None,
+                                    Some(outcome.operation.as_str()),
+                                )
                             }
                             Err(error) => {
                                 let text = format!("{error:#}");
                                 log::line(format!("backend: installation failed: {text}"));
-                                message::install_finished(false, Some(&text))
+                                message::install_finished(false, Some(&text), None)
                             }
                         }
                     }
                     Err(error) => {
                         log::line(format!("backend: invalid installation settings: {error}"));
-                        message::install_finished(false, Some(&error))
+                        message::install_finished(false, Some(&error), None)
                     }
                 };
                 pipe.write_table(&response)?;

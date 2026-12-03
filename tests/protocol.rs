@@ -250,7 +250,7 @@ fn complete_aip_installation_session() -> Result<()> {
     let _shortcut_guard = FileGuard(shortcut.clone());
     write_payload(&package.path().join("payload.zip"))?;
     let config = format!(
-        "protocol = 1\nname = \"{app_name}\"\n\n[defaults]\ninstallLocation = '{}'\ncreateStartMenuFolder = false\ncreateDesktopShortcut = false\n",
+        "protocol = 1\nname = \"{app_name}\"\nappId = \"com.anyinstaller.aip-test\"\nversion = \"1.0.0\"\nversionCode = 100\n\n[defaults]\ninstallLocation = '{}'\ncreateStartMenuFolder = false\ncreateDesktopShortcut = false\n",
         target.display()
     );
     std::fs::write(package.path().join("config.toml"), config)?;
@@ -271,6 +271,31 @@ fn complete_aip_installation_session() -> Result<()> {
     );
 
     server.connect(Duration::from_secs(10))?;
+    let query = frame::encode_frame(
+        format!(
+            "type = \"queryInstallState\"\nlocation = '{}'",
+            target.display()
+        )
+        .as_bytes(),
+    )?;
+    server.write_all(&query, Duration::from_secs(10))?;
+    let install_state = server.read_frame(Duration::from_secs(10))?;
+    assert_eq!(install_state.message_type, "installState");
+    assert_eq!(
+        install_state
+            .document
+            .get("installed")
+            .and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        install_state
+            .document
+            .get("operation")
+            .and_then(toml::Value::as_str),
+        Some("install")
+    );
+
     let mut frames = Vec::new();
     frames.extend(frame::encode_frame(
         format!(
@@ -325,6 +350,7 @@ fn complete_aip_installation_session() -> Result<()> {
         finished.document
     );
     assert_eq!(std::fs::read(target.join("Example.exe"))?, b"executable");
+    assert!(target.join(".aip-install.toml").is_file());
     assert!(std::fs::symlink_metadata(&shortcut)?.is_file());
     assert!(!programs.join(&app_name).exists());
     assert_eq!(
