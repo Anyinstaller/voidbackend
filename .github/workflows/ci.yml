@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all-targets
+      - run: cargo build --release --locked
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Verify Control Flow Guard
+        shell: pwsh
+        run: |
+          $headers = & dumpbin /headers target/release/backend.exe | Out-String
+          if ($headers -notmatch 'Control Flow Guard') {
+            throw 'Control Flow Guard is not enabled'
+          }

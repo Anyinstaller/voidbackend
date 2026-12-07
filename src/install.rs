@@ -1,6 +1,12 @@
 use anyhow::{bail, Context, Result};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use toml::{Table, Value};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+use windows::Win32::System::Threading::CreateMutexW;
 
 use crate::acl;
 use crate::config::Config;
@@ -14,6 +20,11 @@ use crate::winutil;
 
 const MAX_STAGE_ATTEMPTS: usize = 32;
 const MAX_ICON_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TRANSACTION_BYTES: u64 = 64 * 1024;
+const TRANSACTION_PREFIX: &str = ".aip-transaction-";
+const TRANSACTION_SUFFIX: &str = ".toml";
+const BACKUP_PREFIX: &str = ".aip-backup-";
+const STAGE_PREFIX: &str = ".aip-stage-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstallOutcome {
@@ -92,6 +103,354 @@ where
     }
 }
 
+struct InstallLock {
+    handle: HANDLE,
+}
+
+impl InstallLock {
+    fn acquire(target: &Path) -> Result<Self> {
+        let name = format!(
+            r"Local\AnyinstallerInstall-{:016x}",
+            stable_path_hash(target)
+        );
+        let wide = winutil::wide_str(&name);
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }
+            .with_context(|| format!("failed to create install mutex for {}", target.display()))?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            bail!(
+                "another installation is already in progress for {}",
+                target.display()
+            );
+        }
+        Ok(Self { handle })
+    }
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.handle);
+        }
+    }
+}
+
+fn stable_path_hash(path: &Path) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path.to_string_lossy().to_lowercase().as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+struct InstallTransaction {
+    target: PathBuf,
+    backup_path: Option<PathBuf>,
+    stages: Vec<PathBuf>,
+    journal_path: PathBuf,
+}
+
+impl InstallTransaction {
+    fn begin(target: &Path, parent: &Path, stages: &[&Path]) -> Result<Self> {
+        let backup_path = if winutil::attributes_if_exists(target)?.is_some() {
+            let backup = unique_path(parent, BACKUP_PREFIX)?;
+            if winutil::attributes_if_exists(&backup)?.is_some() {
+                bail!(
+                    "backup destination unexpectedly exists: {}",
+                    backup.display()
+                );
+            }
+            Some(backup)
+        } else {
+            None
+        };
+        let transaction = Self {
+            target: target.to_path_buf(),
+            backup_path,
+            stages: stages.iter().map(|path| path.to_path_buf()).collect(),
+            journal_path: unique_transaction_path(parent)?,
+        };
+        transaction.write_journal()?;
+
+        if let Some(backup) = &transaction.backup_path {
+            if let Err(error) = std::fs::rename(target, backup) {
+                let _ = std::fs::remove_file(&transaction.journal_path);
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to move existing installation {} to backup {}",
+                        target.display(),
+                        backup.display()
+                    )
+                });
+            }
+        }
+        Ok(transaction)
+    }
+
+    fn write_journal(&self) -> Result<()> {
+        let mut table = Table::new();
+        table.insert(
+            "target".to_string(),
+            Value::String(self.target.to_string_lossy().into_owned()),
+        );
+        if let Some(backup) = &self.backup_path {
+            table.insert(
+                "backup".to_string(),
+                Value::String(backup.to_string_lossy().into_owned()),
+            );
+        }
+        table.insert(
+            "stages".to_string(),
+            Value::Array(
+                self.stages
+                    .iter()
+                    .map(|stage| Value::String(stage.to_string_lossy().into_owned()))
+                    .collect(),
+            ),
+        );
+        let bytes = toml::to_string(&Value::Table(table))
+            .context("failed to serialize installation transaction journal")?;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.journal_path)
+            .with_context(|| {
+                format!(
+                    "failed to create installation transaction journal {}",
+                    self.journal_path.display()
+                )
+            })?;
+        file.write_all(bytes.as_bytes())
+            .context("failed to write installation transaction journal")?;
+        file.sync_all()
+            .context("failed to sync installation transaction journal")?;
+        Ok(())
+    }
+
+    fn rollback(&self) -> Result<()> {
+        let result = rollback_install(&self.target, self.backup_path.clone());
+        if result.is_ok() {
+            self.remove_journal();
+        }
+        result
+    }
+
+    fn finish_success(&self) {
+        if let Some(backup) = &self.backup_path {
+            if let Err(error) = remove_tree(backup) {
+                log::line(format!(
+                    "backend: installation succeeded but the previous installation backup could not be removed ({}): {error:#}",
+                    backup.display()
+                ));
+                return;
+            }
+        }
+        self.remove_journal();
+    }
+
+    fn remove_journal(&self) {
+        if let Err(error) = std::fs::remove_file(&self.journal_path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log::line(format!(
+                    "backend: could not remove installation transaction journal {}: {error}",
+                    self.journal_path.display()
+                ));
+            }
+        }
+    }
+}
+
+fn unique_transaction_path(parent: &Path) -> Result<PathBuf> {
+    let random = winutil::random_hex::<16>()?;
+    let path = parent.join(format!("{TRANSACTION_PREFIX}{random}{TRANSACTION_SUFFIX}"));
+    if path.to_string_lossy().encode_utf16().count() > path::MAX_INSTALL_PATH_UTF16 {
+        bail!("transaction journal path is too long");
+    }
+    Ok(path)
+}
+
+/// Recover an installation that was interrupted after the old install had
+/// already been moved aside. The journal is intentionally fail-closed: every
+/// path is checked to be a direct child of the install parent before any
+/// rename or deletion is attempted.
+fn recover_interrupted_transaction(parent: &Path) -> Result<()> {
+    let entries = std::fs::read_dir(parent)
+        .with_context(|| format!("failed to inspect install parent {}", parent.display()))?;
+    let mut journals = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with(TRANSACTION_PREFIX) && name.ends_with(TRANSACTION_SUFFIX) {
+            journals.push(entry.path());
+        }
+    }
+    journals.sort();
+    for journal in journals {
+        recover_one_transaction(&journal, parent)?;
+    }
+    Ok(())
+}
+
+fn recover_one_transaction(journal_path: &Path, parent: &Path) -> Result<()> {
+    let metadata = std::fs::symlink_metadata(journal_path).with_context(|| {
+        format!(
+            "failed to inspect transaction journal {}",
+            journal_path.display()
+        )
+    })?;
+    if metadata.file_attributes() & winutil::FILE_ATTRIBUTE_REPARSE_POINT_BITS != 0 {
+        bail!("transaction journal must not be a reparse point");
+    }
+    if !metadata.is_file() {
+        bail!("transaction journal is not a regular file");
+    }
+    if metadata.len() > MAX_TRANSACTION_BYTES {
+        bail!("transaction journal is larger than 64 KiB");
+    }
+
+    let mut text = String::new();
+    File::open(journal_path)
+        .with_context(|| {
+            format!(
+                "failed to open transaction journal {}",
+                journal_path.display()
+            )
+        })?
+        .take(MAX_TRANSACTION_BYTES + 1)
+        .read_to_string(&mut text)
+        .context("failed to read transaction journal")?;
+    if text.len() as u64 > MAX_TRANSACTION_BYTES {
+        bail!("transaction journal is larger than 64 KiB");
+    }
+    let value: Value = toml::from_str(&text).context("transaction journal is not valid TOML")?;
+    let table = value
+        .as_table()
+        .context("transaction journal root must be a TOML table")?;
+    let target = PathBuf::from(required_journal_string(table, "target")?);
+    let backup = table
+        .get("backup")
+        .map(|value| {
+            value
+                .as_str()
+                .map(PathBuf::from)
+                .context("transaction journal backup must be a string")
+        })
+        .transpose()?;
+    let stages = match table.get("stages") {
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(PathBuf::from)
+                    .context("transaction journal stage must be a string")
+            })
+            .collect::<Result<Vec<_>>>()?,
+        Some(_) => bail!("transaction journal stages must be an array"),
+        None => Vec::new(),
+    };
+
+    validate_journal_path(parent, &target, "target", None)?;
+    if let Some(backup) = &backup {
+        validate_journal_path(parent, backup, "backup", Some(BACKUP_PREFIX))?;
+    }
+    for stage in &stages {
+        validate_journal_path(parent, stage, "stage", Some(STAGE_PREFIX))?;
+    }
+
+    let target_exists = winutil::attributes_if_exists(&target)?.is_some();
+    let backup_exists = match &backup {
+        Some(backup) => winutil::attributes_if_exists(backup)?.is_some(),
+        None => false,
+    };
+    if target_exists {
+        validate_recovery_directory(&target, "install target")?;
+        if let Some(backup) = &backup {
+            if backup_exists {
+                validate_recovery_directory(backup, "installation backup")?;
+                remove_tree(backup)?;
+            }
+        }
+    } else if let Some(backup) = &backup {
+        if backup_exists {
+            validate_recovery_directory(backup, "installation backup")?;
+            std::fs::rename(backup, &target).with_context(|| {
+                format!(
+                    "failed to restore interrupted installation {} to {}",
+                    backup.display(),
+                    target.display()
+                )
+            })?;
+        }
+    }
+
+    for stage in &stages {
+        if winutil::attributes_if_exists(stage)?.is_some() {
+            validate_recovery_directory(stage, "installation stage")?;
+            remove_tree(stage)?;
+        }
+    }
+    std::fs::remove_file(journal_path).with_context(|| {
+        format!(
+            "failed to remove transaction journal {}",
+            journal_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+fn required_journal_string(table: &Table, key: &str) -> Result<String> {
+    table
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .with_context(|| format!("transaction journal is missing string field {key}"))
+}
+
+fn validate_journal_path(
+    parent: &Path,
+    candidate: &Path,
+    label: &str,
+    required_prefix: Option<&str>,
+) -> Result<()> {
+    let parent_text = parent.to_string_lossy();
+    let candidate_text = candidate.to_string_lossy();
+    let direct_child = candidate.parent().is_some_and(|candidate_parent| {
+        path::same_or_under(&candidate_parent.to_string_lossy(), &parent_text, false)
+    });
+    if !direct_child
+        || candidate_text.trim_end_matches(['\\', '/']) == parent_text.trim_end_matches(['\\', '/'])
+    {
+        bail!("transaction journal {label} escapes the install parent");
+    }
+    if let Some(prefix) = required_prefix {
+        let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+            bail!("transaction journal {label} has an invalid file name");
+        };
+        if !name.starts_with(prefix) {
+            bail!("transaction journal {label} has an unexpected name");
+        }
+    }
+    winutil::ensure_no_reparse_components(candidate)?;
+    Ok(())
+}
+
+fn validate_recovery_directory(path: &Path, label: &str) -> Result<()> {
+    let attributes = winutil::attributes_if_exists(path)?
+        .with_context(|| format!("{label} is missing: {}", path.display()))?;
+    if !winutil::is_directory(attributes) || winutil::is_reparse_point(attributes) {
+        bail!("{label} is not a safe directory: {}", path.display());
+    }
+    winutil::ensure_no_reparse_components(path)?;
+    Ok(())
+}
+
 /// Execute the complete backend installation transaction.
 ///
 /// The destination directory is replaced as a unit, not merged. A previous
@@ -144,6 +503,8 @@ where
         .parent()
         .context("install location has no parent directory")?;
     ensure_directory_chain(parent)?;
+    let _install_lock = InstallLock::acquire(&install_location)?;
+    recover_interrupted_transaction(parent)?;
     winutil::ensure_no_reparse_components(&install_location)?;
 
     if let Some(attributes) = winutil::attributes_if_exists(&install_location)? {
@@ -219,14 +580,13 @@ where
         .map(|guard| guard.path.clone())
         .unwrap_or_else(|| stage.clone());
 
-    let mut backup_path = backup_existing_install(&install_location, parent)?;
+    let mut journal_stages = vec![stage.as_path()];
+    if let Some(guard) = upgrade_guard.as_ref() {
+        journal_stages.push(guard.path.as_path());
+    }
+    let transaction = InstallTransaction::begin(&install_location, parent, &journal_stages)?;
     if let Err(error) = commit_stage(&commit_source, &install_location) {
-        let rollback = if let Some(backup) = backup_path.take() {
-            restore_backup(&install_location, backup)
-        } else {
-            Ok(())
-        };
-        return Err(with_rollback(error, rollback));
+        return Err(with_rollback(error, transaction.rollback()));
     }
     if let Some(guard) = upgrade_guard.as_mut() {
         guard.mark_moved();
@@ -235,14 +595,12 @@ where
     }
 
     if let Err(error) = reset_dacl_tree(&install_location) {
-        let rollback = rollback_install(&install_location, backup_path.take());
-        return Err(with_rollback(error, rollback));
+        return Err(with_rollback(error, transaction.rollback()));
     }
 
     let target = install_location.join(&launch_relative);
     if let Err(error) = verify_installed_target(&target, &install_location) {
-        let rollback = rollback_install(&install_location, backup_path.take());
-        return Err(with_rollback(error, rollback));
+        return Err(with_rollback(error, transaction.rollback()));
     }
     reporter.emit(InstallStage::CreatingShortcuts, 92, None, None);
     let icon = shortcut_icon_relative
@@ -261,20 +619,12 @@ where
         shortcut_roots,
     );
     if let Err(error) = shortcut_result {
-        let rollback = rollback_install(&install_location, backup_path.take());
-        return Err(with_rollback(error, rollback));
+        return Err(with_rollback(error, transaction.rollback()));
     }
     reporter.emit(InstallStage::CreatingShortcuts, 96, None, None);
 
     reporter.emit(InstallStage::Finishing, 99, None, None);
-    if let Some(backup) = backup_path {
-        if let Err(error) = remove_tree(&backup) {
-            log::line(format!(
-                "backend: installation succeeded but the previous installation backup could not be removed ({}): {error:#}",
-                backup.display()
-            ));
-        }
-    }
+    transaction.finish_success();
     reporter.emit(InstallStage::Finishing, 100, None, None);
 
     Ok(InstallOutcome {
@@ -388,33 +738,6 @@ fn commit_stage(stage: &Path, target: &Path) -> Result<()> {
     })
 }
 
-fn backup_existing_install(target: &Path, parent: &Path) -> Result<Option<PathBuf>> {
-    let Some(attributes) = winutil::attributes_if_exists(target)? else {
-        return Ok(None);
-    };
-    if !winutil::is_directory(attributes) || winutil::is_reparse_point(attributes) {
-        bail!(
-            "existing install location is not a safe directory: {}",
-            target.display()
-        );
-    }
-    let backup = unique_path(parent, ".aip-backup-")?;
-    if winutil::attributes_if_exists(&backup)?.is_some() {
-        bail!(
-            "backup destination unexpectedly exists: {}",
-            backup.display()
-        );
-    }
-    std::fs::rename(target, &backup).with_context(|| {
-        format!(
-            "failed to move existing installation {} to backup {}",
-            target.display(),
-            backup.display()
-        )
-    })?;
-    Ok(Some(backup))
-}
-
 fn restore_backup(target: &Path, backup: PathBuf) -> Result<()> {
     if winutil::attributes_if_exists(&backup)?.is_none() {
         bail!(
@@ -486,7 +809,7 @@ fn ensure_directory_chain(path: &Path) -> Result<()> {
 
 fn create_stage_directory(parent: &Path) -> Result<PathBuf> {
     for _ in 0..MAX_STAGE_ATTEMPTS {
-        let stage = unique_path(parent, ".aip-stage-")?;
+        let stage = unique_path(parent, STAGE_PREFIX)?;
         if stage.to_string_lossy().encode_utf16().count() > path::MAX_INSTALL_PATH_UTF16 {
             bail!("staging path is too long");
         }
@@ -1039,6 +1362,83 @@ mod tests {
         std::fs::write(current.join("file"), b"x").unwrap();
         remove_tree(root.path()).unwrap();
         assert!(!root.path().exists());
+    }
+
+    #[test]
+    fn active_install_lock_blocks_a_second_install() {
+        let root = tempfile::tempdir().unwrap();
+        let _first = InstallLock::acquire(&root.path().join("Example")).unwrap();
+        assert!(InstallLock::acquire(&root.path().join("Example")).is_err());
+    }
+
+    fn write_test_journal(parent: &Path, target: &Path, backup: &Path, stage: &Path) -> PathBuf {
+        let journal = parent.join(".aip-transaction-test.toml");
+        let transaction = InstallTransaction {
+            target: target.to_path_buf(),
+            backup_path: Some(backup.to_path_buf()),
+            stages: vec![stage.to_path_buf()],
+            journal_path: journal.clone(),
+        };
+        transaction.write_journal().unwrap();
+        journal
+    }
+
+    #[test]
+    fn recovers_backup_when_target_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let target = parent.join("Example");
+        let backup = parent.join(".aip-backup-test");
+        let stage = parent.join(".aip-stage-test");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("old.txt"), b"old").unwrap();
+        std::fs::rename(&target, &backup).unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        std::fs::write(stage.join("new.txt"), b"new").unwrap();
+        let journal = write_test_journal(parent, &target, &backup, &stage);
+
+        recover_interrupted_transaction(parent).unwrap();
+
+        assert_eq!(std::fs::read(target.join("old.txt")).unwrap(), b"old");
+        assert!(!backup.exists());
+        assert!(!stage.exists());
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn keeps_committed_target_and_removes_old_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let target = parent.join("Example");
+        let backup = parent.join(".aip-backup-test");
+        let stage = parent.join(".aip-stage-test");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("new.txt"), b"new").unwrap();
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join("old.txt"), b"old").unwrap();
+        std::fs::create_dir(&stage).unwrap();
+        let journal = write_test_journal(parent, &target, &backup, &stage);
+
+        recover_interrupted_transaction(parent).unwrap();
+
+        assert_eq!(std::fs::read(target.join("new.txt")).unwrap(), b"new");
+        assert!(!backup.exists());
+        assert!(!stage.exists());
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn rejects_journal_paths_outside_the_install_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("apps");
+        std::fs::create_dir(&parent).unwrap();
+        let target = root.path().join("outside");
+        let backup = parent.join(".aip-backup-test");
+        let stage = parent.join(".aip-stage-test");
+        let journal = write_test_journal(&parent, &target, &backup, &stage);
+
+        assert!(recover_interrupted_transaction(&parent).is_err());
+        assert!(journal.exists());
     }
 
     #[test]

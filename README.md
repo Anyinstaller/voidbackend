@@ -28,6 +28,7 @@ AIP 规范 / AIP specification: <https://github.com/Anyinstaller/aip/blob/main/d
 - 在目标父目录下创建 128 位随机、仅当前用户与 SYSTEM 可访问的私有暂存目录。
 - 安全解压 ZIP：CRC、实际大小、压缩比、条目类型、路径、设备名、ADS、重复项和大小限制。
 - 使用临时文件与旧快捷方式备份，原子式提升快捷方式；失败时回滚。
+- 安装父目录使用互斥锁并写入事务日志；进程被强制终止后，下次安装会恢复旧目录或清理已提交事务。
 - 使用 `SHGetKnownFolderPath`、`IShellLinkW`、`IPersistFile` 创建快捷方式。
 - 可用时将 `config.icon` 安全复制为安装目录内的内部图标文件并用于快捷方式；失败则回退目标 EXE 图标。
 - 不联网、不执行 shell、不启动 payload 中的程序或脚本。

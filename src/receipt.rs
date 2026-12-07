@@ -268,7 +268,12 @@ fn read_receipt(path: &Path) -> Result<Option<InstallReceipt>> {
         .filter(|value| !value.is_empty())
         .context("install receipt appId is missing")?;
     let version = match table.get("version") {
-        Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+        Some(Value::String(value)) if !value.is_empty() => {
+            if value.chars().any(char::is_control) {
+                bail!("install receipt version must not contain control characters");
+            }
+            Some(value.clone())
+        }
         Some(Value::String(_)) | None => None,
         Some(_) => bail!("install receipt version must be a string"),
     };
